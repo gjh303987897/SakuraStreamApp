@@ -147,6 +147,58 @@
      - `kind=file` 继续走 `/play?profile=...`；`kind=hls` 走 `/hls/{profile}/playlist.m3u8` 和 manifest 内的 segment API。
    - 当前进展：前端已接入 V3 profile 列表和 HLS 播放规则，播放器顶部“播放版本”会显示 HLS/file 类型；播放 URL 和诊断探测都会携带用户选择的 `profile` 并根据 `kind` 选择 `/play` 或 HLS manifest。诊断探测结果已从播放器页面转移到隐藏开发者日志。
 
+8. HLS 播放可以加载但无法拖动进度条，需要排查 seek 能力。
+   - 反馈：`h264-hls` 视频可以请求 playlist 和多个 `.ts` segment，但播放器进度条无法拖动/seek。
+   - 样本：
+     - 平台：Bilibili
+     - `vid`：`319768870103552000`
+     - profile：`h264-hls`
+     - playback kind：`hls`
+     - 标题：上海出发去丹东，飞机到沈阳转大巴，走一条不一样的路线去思密达，又是一次韩国出差行
+   - 前端日志要点：
+     - `media_error_code=0`，`media_error_key=player.mediaErrorUnknown`。
+     - HLS manifest 探测 `HTTP 200`，`Content-Type=application/vnd.apple.mpegurl; charset=utf-8`。
+     - `Content-Range`、`Accept-Ranges`、`Content-Length` 为空。
+     - 播放 URL 为 `/api/v1/admin/bilibili/stored/videos/{vid}/hls/h264-hls/playlist.m3u8?access_token=[redacted]`。
+   - 后端日志要点：
+     - `/profiles` 返回 `200`。
+     - `/hls/h264-hls/playlist.m3u8` 返回 `200`。
+     - `/hls/h264-hls/segments/segment_00000.ts` 到至少 `segment_00009.ts` 返回 `200`。
+     - 同一批日志中另有 `320130849343279104` 的 HLS playlist 和 segment 请求也返回 `200`。
+   - 初步判断：鉴权和 HLS 文件读取大概率正常；问题更可能在 HLS manifest 是否提供 VOD 可 seek 所需信息、segment 时长/playlist 元数据、Vidstack/hls.js seekable range 识别，或前端错误处理误把 seek/loading 状态当成 media error。
+   - 后续排查：
+     - 检查 manifest 是否包含 `#EXT-X-PLAYLIST-TYPE:VOD`、`#EXT-X-ENDLIST`、稳定的 `#EXTINF` 时长和正确 segment URL。
+     - 在前端开发者日志中记录 HLS/Vidstack 的 `duration`、`seekable`、`buffered`、`currentTime`、`readyState`、hls.js fatal/non-fatal error detail。
+     - 验证同一视频的 `h264-mp4` 或 `original` 是否可以 seek，用于区分 HLS 特有问题和播放器控件问题。
+     - 只读后端文档/源码确认 HLS manifest rewrite 是否会影响 seek；不得直接修改后端。
+   - 当前进展：已在前端强制 HLS 走本地 `hls.js`，播放前会拉取 manifest 并生成规范化 blob manifest，补齐 `#EXT-X-PLAYLIST-TYPE:VOD` / `#EXT-X-ENDLIST`，同时把 segment URI 改写为绝对 URL；已增加 HLS manifest 规范化、hls.js 错误、`duration` / `seekable` / `buffered` / `currentTime` / `readyState` 诊断日志。仍需在 Wails 实际播放样本 `319768870103552000` 上复测拖动进度条。
+
+9. 播放器全屏按钮不可用。
+   - 反馈：Vidstack 播放器控制栏中的全屏按钮点击后不可用或无法进入全屏。
+   - 期望行为：
+     - 点击全屏后只让视频播放器本体进入全屏。
+     - 右侧播放列表不进入全屏视图。
+     - 如果当前 Wails WebView 或系统限制不支持全屏，应给出清晰但不打断播放的提示。
+   - 初步可能范围：Vidstack fullscreen provider 绑定、播放器容器 ref、CSS `fullscreen` 样式、Wails WebView 全屏能力、按钮事件被覆盖或禁用状态判断错误。
+   - 后续排查：
+     - 记录点击全屏时的前端错误、Vidstack fullscreen state、`document.fullscreenEnabled`、`document.fullscreenElement`。
+     - 确认全屏目标元素是否为播放器根节点，而不是页面布局容器或右侧播放列表。
+     - 验证 Wails WebView 环境是否支持标准 Fullscreen API；如果不支持，前端需要显示明确提示。
+   - 当前进展：已隐藏 Vidstack 社区皮肤内置全屏按钮，改用前端自定义全屏按钮；按钮优先对播放器 shell 使用标准 Fullscreen API，失败时尝试 WebKit/provider fallback，并在不可用时显示提示和写入开发者日志。仍需在 Wails 实际窗口中确认系统全屏能力。
+
+10. 播放器画中画按钮不可用。
+   - 反馈：Vidstack 播放器控制栏中的画中画按钮点击后不可用或无法进入 PIP。
+   - 期望行为：
+     - 如果当前 WebView/系统支持 PIP，点击后进入画中画。
+     - 如果当前 WebView/系统不支持 PIP，点击后弹出错误通知。
+     - PIP 不可用不应影响普通播放、暂停、进度控制和播放版本切换。
+   - 初步可能范围：Wails WebView 不支持 Picture-in-Picture API、Vidstack PIP provider 状态识别错误、按钮禁用状态未正确反映能力、PIP 错误没有进入现有错误通知/开发者日志。
+   - 后续排查：
+     - 记录点击 PIP 时的前端错误、Vidstack PIP state、`document.pictureInPictureEnabled`、video `disablePictureInPicture` 状态。
+     - 区分“环境不支持 PIP”和“前端事件/状态绑定失败”两类结果。
+     - 如果确认环境不支持，需要隐藏或禁用 PIP 按钮并显示可理解提示；不修改后端。
+   - 当前进展：已隐藏 Vidstack 社区皮肤内置 PIP 按钮，改用前端自定义 PIP 按钮；按钮优先使用标准 Picture-in-Picture API，再尝试 WebKit presentation mode 和 Vidstack provider fallback，不可用时显示提示并写入开发者日志。仍需在 Wails 实际窗口中确认 WebView 是否支持 PIP。
+
 ### P1 新增能力
 
 1. 增加 i18n 国际化支持。

@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Button, CircularProgress, IconButton, Tooltip, Typography } from '@mui/material';
-import { Check, Gauge, ListVideo, MonitorCog, PictureInPicture, Repeat, Repeat1 } from 'lucide-react';
+import { Check, Gauge, ListVideo, Maximize2, Minimize2, MonitorCog, PictureInPicture, PictureInPicture2, Repeat, Repeat1 } from 'lucide-react';
 import { MediaCommunitySkin, MediaOutlet, MediaPlayer } from '@vidstack/react';
 import { isHLSProvider } from 'vidstack';
 import type { HLSProvider, MediaPlayerElement } from 'vidstack';
@@ -31,6 +31,18 @@ export interface VidstackVideoRenderIssue {
   volume: number;
 }
 
+export interface VidstackPlayerDiagnostic {
+  type:
+    | 'fullscreen-error'
+    | 'pip-error'
+    | 'hls-error'
+    | 'hls-manifest-normalized'
+    | 'hls-manifest-normalize-error'
+    | 'hls-seek-state';
+  message?: string;
+  details: Record<string, unknown>;
+}
+
 interface VidstackVideoPlayerProps {
   src: string;
   sourceType: VidstackSourceType;
@@ -50,6 +62,8 @@ interface VidstackVideoPlayerProps {
   onCanPlay: () => void;
   onVideoRenderIssue: (issue: VidstackVideoRenderIssue) => void;
   onPipUnavailable: () => void;
+  onFullscreenUnavailable: () => void;
+  onPlayerDiagnostic: (diagnostic: VidstackPlayerDiagnostic) => void;
   t: (key: string, vars?: Record<string, string | number>) => string;
 }
 
@@ -59,6 +73,33 @@ interface RestoreState {
   videoKey: string;
   currentTime: number;
   wasPlaying: boolean;
+}
+
+interface NormalizedHlsManifest {
+  text: string;
+  addedPlaylistType: boolean;
+  addedEndList: boolean;
+  rewrittenUris: number;
+}
+
+interface WebKitFullscreenDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+  webkitFullscreenEnabled?: boolean;
+}
+
+interface WebKitFullscreenElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface WebKitVideoElement extends HTMLVideoElement {
+  webkitPresentationMode?: 'picture-in-picture' | 'inline' | 'fullscreen';
+  webkitDisplayingFullscreen?: boolean;
+  webkitSupportsPresentationMode?: (mode: 'picture-in-picture' | 'inline' | 'fullscreen') => boolean;
+  webkitSetPresentationMode?: (mode: 'picture-in-picture' | 'inline' | 'fullscreen') => Promise<void> | void;
+  webkitSupportsFullscreen?: boolean;
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
 }
 
 function playbackModeLabel(mode: PlaybackMode, t: VidstackVideoPlayerProps['t']) {
@@ -75,7 +116,11 @@ function playbackModeLabel(mode: PlaybackMode, t: VidstackVideoPlayerProps['t'])
 function isPictureInPictureSupported(video: HTMLVideoElement | null) {
   if (!video || typeof document === 'undefined') return false;
   const pipVideo = video as HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> };
-  return Boolean(document.pictureInPictureEnabled && pipVideo.requestPictureInPicture);
+  const webkitVideo = video as WebKitVideoElement;
+  return Boolean(
+    (document.pictureInPictureEnabled && typeof pipVideo.requestPictureInPicture === 'function' && !video.disablePictureInPicture) ||
+      (webkitVideo.webkitSupportsPresentationMode?.('picture-in-picture') && webkitVideo.webkitSetPresentationMode)
+  );
 }
 
 function providerVideo(provider: unknown) {
@@ -104,6 +149,180 @@ function configureHlsProvider(provider: unknown) {
   if (!isHLSProvider(provider)) return;
   const hlsProvider = provider as HLSProvider;
   hlsProvider.library = loadHlsLibrary;
+  hlsProvider.config = {
+    lowLatencyMode: false,
+    enableWorker: true,
+    backBufferLength: 90,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 600
+  };
+}
+
+function errorMessage(error: unknown) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return '';
+}
+
+function redactAccessToken(value: string) {
+  try {
+    const url = new URL(value);
+    if (url.searchParams.has('access_token')) {
+      url.searchParams.set('access_token', '[redacted]');
+    }
+    return url.toString();
+  } catch {
+    return value.replace(/access_token=[^&]+/g, 'access_token=[redacted]');
+  }
+}
+
+function timeRangesToArray(ranges: TimeRanges | null | undefined) {
+  const values: Array<{ start: number; end: number }> = [];
+  if (!ranges) return values;
+  for (let index = 0; index < ranges.length; index += 1) {
+    try {
+      values.push({ start: ranges.start(index), end: ranges.end(index) });
+    } catch {
+      break;
+    }
+  }
+  return values;
+}
+
+function mediaSnapshot(video: HTMLVideoElement | null) {
+  const seekable = timeRangesToArray(video?.seekable);
+  const buffered = timeRangesToArray(video?.buffered);
+  const seekableStart = seekable[0]?.start ?? 0;
+  const seekableEnd = seekable[seekable.length - 1]?.end ?? 0;
+  return {
+    ready_state: video?.readyState ?? 0,
+    network_state: video?.networkState ?? 0,
+    current_time: video?.currentTime ?? 0,
+    duration: video?.duration ?? 0,
+    paused: video?.paused ?? true,
+    ended: video?.ended ?? false,
+    seeking: video?.seeking ?? false,
+    seekable,
+    buffered,
+    seekable_start: seekableStart,
+    seekable_end: seekableEnd,
+    seekable_window: Math.max(seekableEnd - seekableStart, 0)
+  };
+}
+
+function isFullscreenActive(target: HTMLElement | null) {
+  if (!target || typeof document === 'undefined') return false;
+  const webkitDocument = document as WebKitFullscreenDocument;
+  return document.fullscreenElement === target || webkitDocument.webkitFullscreenElement === target;
+}
+
+function isFullscreenSupported(target: HTMLElement | null, video: HTMLVideoElement | null) {
+  if (!target || typeof document === 'undefined') return false;
+  const webkitDocument = document as WebKitFullscreenDocument;
+  const webkitTarget = target as WebKitFullscreenElement;
+  const webkitVideo = video as WebKitVideoElement | null;
+  return Boolean(
+    (document.fullscreenEnabled && target.requestFullscreen) ||
+      (webkitDocument.webkitFullscreenEnabled && webkitTarget.webkitRequestFullscreen) ||
+      (webkitVideo?.webkitSupportsFullscreen && webkitVideo.webkitEnterFullscreen)
+  );
+}
+
+function isPipActive(video: HTMLVideoElement | null) {
+  if (!video || typeof document === 'undefined') return false;
+  const webkitVideo = video as WebKitVideoElement;
+  return document.pictureInPictureElement === video || webkitVideo.webkitPresentationMode === 'picture-in-picture';
+}
+
+function isLikelyUriLine(line: string) {
+  const trimmed = line.trim();
+  return Boolean(trimmed && !trimmed.startsWith('#'));
+}
+
+function resolveManifestUri(value: string, manifestUrl: string) {
+  if (!value || value.startsWith('data:') || value.startsWith('blob:')) return value;
+  try {
+    return new URL(value, manifestUrl).toString();
+  } catch {
+    return value;
+  }
+}
+
+function rewriteManifestAttributeUris(line: string, manifestUrl: string) {
+  let rewritten = 0;
+  const nextLine = line.replace(/URI=(?:"([^"]+)"|([^,]+))/g, (match, quoted: string | undefined, plain: string | undefined) => {
+    const original = quoted ?? plain ?? '';
+    const resolved = resolveManifestUri(original, manifestUrl);
+    if (resolved !== original) rewritten += 1;
+    return quoted !== undefined ? `URI="${resolved}"` : `URI=${resolved}`;
+  });
+  return { line: nextLine, rewritten };
+}
+
+function normalizeHlsManifest(text: string, manifestUrl: string): NormalizedHlsManifest {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const hasPlaylistType = lines.some((line) => line.trim().startsWith('#EXT-X-PLAYLIST-TYPE:'));
+  const hasEndList = lines.some((line) => line.trim() === '#EXT-X-ENDLIST');
+  let insertedPlaylistType = false;
+  let rewrittenUris = 0;
+
+  const normalized = lines
+    .filter((line, index) => !(index === lines.length - 1 && line === ''))
+    .flatMap((line) => {
+      const result: string[] = [];
+      if (!hasPlaylistType && !insertedPlaylistType && (line.trim().startsWith('#EXT-X-VERSION:') || (line.trim() === '#EXTM3U' && !lines.some((item) => item.trim().startsWith('#EXT-X-VERSION:'))))) {
+        result.push(line, '#EXT-X-PLAYLIST-TYPE:VOD');
+        insertedPlaylistType = true;
+        return result;
+      }
+      if (isLikelyUriLine(line)) {
+        const resolved = resolveManifestUri(line.trim(), manifestUrl);
+        if (resolved !== line.trim()) rewrittenUris += 1;
+        result.push(resolved);
+        return result;
+      }
+      if (line.includes('URI=')) {
+        const rewritten = rewriteManifestAttributeUris(line, manifestUrl);
+        rewrittenUris += rewritten.rewritten;
+        result.push(rewritten.line);
+        return result;
+      }
+      result.push(line);
+      return result;
+    });
+
+  if (!hasPlaylistType && !insertedPlaylistType) {
+    normalized.splice(1, 0, '#EXT-X-PLAYLIST-TYPE:VOD');
+    insertedPlaylistType = true;
+  }
+  if (!hasEndList) {
+    normalized.push('#EXT-X-ENDLIST');
+  }
+
+  return {
+    text: `${normalized.join('\n')}\n`,
+    addedPlaylistType: insertedPlaylistType,
+    addedEndList: !hasEndList,
+    rewrittenUris
+  };
+}
+
+function hlsErrorDetails(event: Event, video: HTMLVideoElement | null) {
+  const detail = (event as CustomEvent<Record<string, unknown>>).detail || {};
+  const response = (detail.response || {}) as Record<string, unknown>;
+  const error = detail.error;
+  return {
+    event_type: event.type,
+    fatal: detail.fatal,
+    hls_type: detail.type,
+    hls_details: detail.details,
+    reason: detail.reason,
+    error: errorMessage(error),
+    response_code: response.code,
+    response_text: response.text,
+    response_url: typeof response.url === 'string' ? redactAccessToken(response.url) : '',
+    media_state: mediaSnapshot(video)
+  };
 }
 
 export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackVideoPlayerProps>(function VidstackVideoPlayer(
@@ -126,26 +345,38 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
     onCanPlay,
     onVideoRenderIssue,
     onPipUnavailable,
+    onFullscreenUnavailable,
+    onPlayerDiagnostic,
     t
   },
   ref
 ) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<MediaPlayerElement | null>(null);
   const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
   const restoreRef = useRef<RestoreState | null>(null);
   const renderIssueReportedRef = useRef('');
+  const seekStateReportedRef = useRef('');
   const onPlaybackRateChangeRef = useRef(onPlaybackRateChange);
   const onLoadedMetadataRef = useRef(onLoadedMetadata);
   const onEndedRef = useRef(onEnded);
   const onErrorRef = useRef(onError);
   const onCanPlayRef = useRef(onCanPlay);
   const onVideoRenderIssueRef = useRef(onVideoRenderIssue);
+  const onPlayerDiagnosticRef = useRef(onPlayerDiagnostic);
   const videoKeyRef = useRef(videoKey);
+  const srcRef = useRef(src);
+  const sourceTypeRef = useRef(sourceType);
   const [nativeVideo, setNativeVideo] = useState<HTMLVideoElement | null>(null);
+  const [playableSrc, setPlayableSrc] = useState(src);
+  const [sourcePreparing, setSourcePreparing] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [modeOpen, setModeOpen] = useState(false);
   const [speedOpen, setSpeedOpen] = useState(false);
   const [pipSupported, setPipSupported] = useState(true);
+  const [pipActive, setPipActive] = useState(false);
+  const [fullscreenSupported, setFullscreenSupported] = useState(true);
+  const [fullscreenActive, setFullscreenActive] = useState(false);
 
   useEffect(() => {
     if (typeof ref === 'function') {
@@ -168,12 +399,76 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
     onErrorRef.current = onError;
     onCanPlayRef.current = onCanPlay;
     onVideoRenderIssueRef.current = onVideoRenderIssue;
+    onPlayerDiagnosticRef.current = onPlayerDiagnostic;
     videoKeyRef.current = videoKey;
-  }, [onCanPlay, onEnded, onError, onLoadedMetadata, onPlaybackRateChange, onVideoRenderIssue, videoKey]);
+    srcRef.current = src;
+    sourceTypeRef.current = sourceType;
+  }, [onCanPlay, onEnded, onError, onLoadedMetadata, onPlaybackRateChange, onPlayerDiagnostic, onVideoRenderIssue, sourceType, src, videoKey]);
+
+  useEffect(() => {
+    let alive = true;
+    let objectUrl = '';
+
+    if (!src || sourceType !== 'hls') {
+      setPlayableSrc(src);
+      setSourcePreparing(false);
+      return undefined;
+    }
+
+    setPlayableSrc('');
+    setSourcePreparing(true);
+    fetch(src, { credentials: 'include' })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(response.statusText || `HTTP ${response.status}`);
+        }
+        const manifest = await response.text();
+        const normalized = normalizeHlsManifest(manifest, src);
+        objectUrl = URL.createObjectURL(new Blob([normalized.text], { type: 'application/vnd.apple.mpegurl' }));
+        if (!alive) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        setPlayableSrc(objectUrl);
+        setSourcePreparing(false);
+        onPlayerDiagnosticRef.current({
+          type: 'hls-manifest-normalized',
+          details: {
+            manifest_url: redactAccessToken(src),
+            blob_url_created: true,
+            original_bytes: manifest.length,
+            normalized_bytes: normalized.text.length,
+            added_playlist_type_vod: normalized.addedPlaylistType,
+            added_endlist: normalized.addedEndList,
+            rewritten_uris: normalized.rewrittenUris
+          }
+        });
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setPlayableSrc(src);
+        setSourcePreparing(false);
+        onPlayerDiagnosticRef.current({
+          type: 'hls-manifest-normalize-error',
+          message: errorMessage(err),
+          details: {
+            manifest_url: redactAccessToken(src),
+            error: errorMessage(err)
+          }
+        });
+      });
+
+    return () => {
+      alive = false;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [sourceType, src]);
 
   const mediaSrc = useMemo(
-    () => (src ? { src, type: sourceType === 'hls' ? 'application/vnd.apple.mpegurl' : 'video/mp4' } : []),
-    [sourceType, src]
+    () => (playableSrc ? { src: playableSrc, type: sourceType === 'hls' ? 'application/vnd.apple.mpegurl' : 'video/mp4' } : []),
+    [playableSrc, sourceType]
   );
 
   const translations = useMemo<CommunitySkinTranslations>(
@@ -212,6 +507,9 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
       nativeVideoRef.current = video;
       setNativeVideo(video);
       setPipSupported(isPictureInPictureSupported(video));
+      setPipActive(isPipActive(video));
+      setFullscreenSupported(isFullscreenSupported(shellRef.current, video));
+      setFullscreenActive(isFullscreenActive(shellRef.current));
     };
     const handleProviderSetup = (event: Event) => {
       const provider = (event as CustomEvent<unknown>).detail;
@@ -225,23 +523,46 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
     };
     const handleHlsProviderError = (event: Event) => {
       const detail = (event as CustomEvent<{ fatal?: boolean }>).detail;
+      onPlayerDiagnosticRef.current({
+        type: 'hls-error',
+        message: event.type,
+        details: hlsErrorDetails(event, nativeVideoRef.current)
+      });
       if (!detail || detail.fatal !== false) {
         onErrorRef.current();
       }
     };
 
     updateVideo(queryVideo(player));
+    const handleFullscreenChange = () => {
+      setFullscreenActive(isFullscreenActive(shellRef.current));
+      setFullscreenSupported(isFullscreenSupported(shellRef.current, nativeVideoRef.current));
+    };
+    const handlePipChange = () => {
+      setPipActive(isPipActive(nativeVideoRef.current));
+      setPipSupported(isPictureInPictureSupported(nativeVideoRef.current));
+    };
     player.addEventListener('provider-setup', handleProviderSetup);
     player.addEventListener('provider-change', handleProviderChange);
     player.addEventListener('hls-unsupported', handleHlsProviderError);
     player.addEventListener('hls-lib-load-error', handleHlsProviderError);
     player.addEventListener('hls-error', handleHlsProviderError);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    document.addEventListener('enterpictureinpicture', handlePipChange);
+    document.addEventListener('leavepictureinpicture', handlePipChange);
+    document.addEventListener('webkitpresentationmodechanged', handlePipChange);
     return () => {
       player.removeEventListener('provider-setup', handleProviderSetup);
       player.removeEventListener('provider-change', handleProviderChange);
       player.removeEventListener('hls-unsupported', handleHlsProviderError);
       player.removeEventListener('hls-lib-load-error', handleHlsProviderError);
       player.removeEventListener('hls-error', handleHlsProviderError);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('enterpictureinpicture', handlePipChange);
+      document.removeEventListener('leavepictureinpicture', handlePipChange);
+      document.removeEventListener('webkitpresentationmodechanged', handlePipChange);
     };
   }, []);
 
@@ -266,24 +587,74 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
     });
   }
 
+  function reportHlsSeekState(video: HTMLVideoElement, reason: string) {
+    if (sourceTypeRef.current !== 'hls' || nativeVideoRef.current !== video) return;
+    const snapshot = mediaSnapshot(video);
+    const duration = Number(snapshot.duration);
+    const hasDuration = Number.isFinite(duration) && duration > 0;
+    const hasSeekableWindow = Number(snapshot.seekable_window) > 0;
+    const problem = !hasDuration || !hasSeekableWindow;
+    const key = `${srcRef.current}:${reason}:${problem ? 'problem' : 'ok'}:${Math.round(duration || 0)}:${Math.round(Number(snapshot.seekable_window) || 0)}`;
+    if (seekStateReportedRef.current === key) return;
+    seekStateReportedRef.current = key;
+    onPlayerDiagnosticRef.current({
+      type: 'hls-seek-state',
+      details: {
+        reason,
+        source_url: redactAccessToken(srcRef.current),
+        playable_source_is_blob: playableSrc.startsWith('blob:'),
+        has_duration: hasDuration,
+        has_seekable_window: hasSeekableWindow,
+        likely_seekable: hasDuration && hasSeekableWindow,
+        media_state: snapshot
+      }
+    });
+  }
+
   useEffect(() => {
     const video = nativeVideo;
     if (!video) return undefined;
 
     const handleRateChange = () => onPlaybackRateChangeRef.current(video.playbackRate);
-    const handleLoadedMetadataEvent = () => handleLoadedMetadata(video);
+    const scheduleHlsSeekStateReport = (reason: string) => {
+      window.setTimeout(() => reportHlsSeekState(video, reason), 0);
+      window.setTimeout(() => reportHlsSeekState(video, `${reason}:delayed`), 1500);
+    };
+    const handleLoadedMetadataEvent = () => {
+      handleLoadedMetadata(video);
+      setPipSupported(isPictureInPictureSupported(video));
+      setFullscreenSupported(isFullscreenSupported(shellRef.current, video));
+      scheduleHlsSeekStateReport('loadedmetadata');
+    };
     const handleEnded = () => onEndedRef.current();
     const handleError = () => onErrorRef.current();
-    const handleCanPlay = () => onCanPlayRef.current();
-    const handlePlaybackProgress = () => reportVideoRenderIssue(video);
+    const handleCanPlay = () => {
+      onCanPlayRef.current();
+      scheduleHlsSeekStateReport('canplay');
+    };
+    const handleDurationChange = () => scheduleHlsSeekStateReport('durationchange');
+    const handleProgress = () => scheduleHlsSeekStateReport('progress');
+    const handlePlaybackProgress = () => {
+      reportVideoRenderIssue(video);
+      if (video.currentTime > 1) reportHlsSeekState(video, 'playback-progress');
+    };
+    const handlePipChange = () => {
+      setPipActive(isPipActive(video));
+      setPipSupported(isPictureInPictureSupported(video));
+    };
 
     video.addEventListener('ratechange', handleRateChange);
     video.addEventListener('loadedmetadata', handleLoadedMetadataEvent);
     video.addEventListener('ended', handleEnded);
     video.addEventListener('error', handleError);
     video.addEventListener('canplay', handleCanPlay);
+    video.addEventListener('durationchange', handleDurationChange);
+    video.addEventListener('progress', handleProgress);
     video.addEventListener('playing', handlePlaybackProgress);
     video.addEventListener('timeupdate', handlePlaybackProgress);
+    video.addEventListener('enterpictureinpicture', handlePipChange);
+    video.addEventListener('leavepictureinpicture', handlePipChange);
+    video.addEventListener('webkitpresentationmodechanged', handlePipChange);
 
     return () => {
       video.removeEventListener('ratechange', handleRateChange);
@@ -291,10 +662,15 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
       video.removeEventListener('ended', handleEnded);
       video.removeEventListener('error', handleError);
       video.removeEventListener('canplay', handleCanPlay);
+      video.removeEventListener('durationchange', handleDurationChange);
+      video.removeEventListener('progress', handleProgress);
       video.removeEventListener('playing', handlePlaybackProgress);
       video.removeEventListener('timeupdate', handlePlaybackProgress);
+      video.removeEventListener('enterpictureinpicture', handlePipChange);
+      video.removeEventListener('leavepictureinpicture', handlePipChange);
+      video.removeEventListener('webkitpresentationmodechanged', handlePipChange);
     };
-  }, [nativeVideo]);
+  }, [nativeVideo, playableSrc]);
 
   useEffect(() => {
     restoreRef.current = null;
@@ -306,7 +682,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
   useEffect(() => {
     const video = nativeVideo;
     renderIssueReportedRef.current = '';
-    if (!src) {
+    if (!playableSrc) {
       void video?.pause();
       return undefined;
     }
@@ -326,7 +702,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
 
     const loadTimer = window.setTimeout(() => {
       const currentVideo = nativeVideoRef.current;
-      if (!currentVideo || (isActiveSource(currentVideo, src, sourceType) && currentVideo.readyState === 0)) {
+      if (!currentVideo || (isActiveSource(currentVideo, playableSrc, sourceType) && currentVideo.readyState === 0)) {
         onErrorRef.current();
       }
     }, 8000);
@@ -334,7 +710,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
     const renderTimers = [3000, 6000, 9000].map((delay) =>
       window.setTimeout(() => {
         const currentVideo = nativeVideoRef.current;
-        if (currentVideo && isActiveSource(currentVideo, src, sourceType)) {
+        if (currentVideo && isActiveSource(currentVideo, playableSrc, sourceType)) {
           reportVideoRenderIssue(currentVideo);
         }
       }, delay)
@@ -345,7 +721,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
       window.clearTimeout(loadTimer);
       renderTimers.forEach((timer) => window.clearTimeout(timer));
     };
-  }, [nativeVideo, sourceType, src, title]);
+  }, [nativeVideo, playableSrc, sourceType, title]);
 
   useEffect(() => {
     const player = playerRef.current;
@@ -379,6 +755,130 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
   function selectPlaybackRate(rate: number) {
     setSpeedOpen(false);
     onPlaybackRateChange(rate);
+  }
+
+  async function toggleFullscreen() {
+    const shell = shellRef.current;
+    const video = nativeVideoRef.current;
+    const player = playerRef.current;
+    const webkitDocument = document as WebKitFullscreenDocument;
+    const webkitShell = shell as WebKitFullscreenElement | null;
+    const webkitVideo = video as WebKitVideoElement | null;
+
+    try {
+      if (fullscreenActive || isFullscreenActive(shell) || Boolean(webkitVideo?.webkitDisplayingFullscreen)) {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (webkitDocument.webkitExitFullscreen) {
+          await webkitDocument.webkitExitFullscreen();
+        } else if (player) {
+          await player.exitFullscreen('provider');
+        } else if (webkitVideo?.webkitExitFullscreen) {
+          webkitVideo.webkitExitFullscreen();
+        }
+        setFullscreenActive(false);
+        return;
+      }
+
+      if (shell && document.fullscreenEnabled && shell.requestFullscreen) {
+        await shell.requestFullscreen();
+        setFullscreenActive(true);
+        return;
+      }
+      if (webkitDocument.webkitFullscreenEnabled && webkitShell?.webkitRequestFullscreen) {
+        await webkitShell.webkitRequestFullscreen();
+        setFullscreenActive(true);
+        return;
+      }
+      if (player) {
+        await player.enterFullscreen('provider');
+        setFullscreenActive(true);
+        return;
+      }
+      if (webkitVideo?.webkitSupportsFullscreen && webkitVideo.webkitEnterFullscreen) {
+        webkitVideo.webkitEnterFullscreen();
+        setFullscreenActive(true);
+        return;
+      }
+
+      throw new Error('Fullscreen API is not supported');
+    } catch (err) {
+      setFullscreenSupported(false);
+      onFullscreenUnavailable();
+      onPlayerDiagnosticRef.current({
+        type: 'fullscreen-error',
+        message: errorMessage(err),
+        details: {
+          error: errorMessage(err),
+          document_fullscreen_enabled: document.fullscreenEnabled,
+          has_document_fullscreen_element: Boolean(document.fullscreenElement),
+          has_shell_request_fullscreen: Boolean(shell?.requestFullscreen),
+          webkit_fullscreen_enabled: Boolean(webkitDocument.webkitFullscreenEnabled),
+          has_webkit_shell_request_fullscreen: Boolean(webkitShell?.webkitRequestFullscreen),
+          video_webkit_supports_fullscreen: Boolean(webkitVideo?.webkitSupportsFullscreen),
+          has_player: Boolean(player),
+          media_state: mediaSnapshot(video)
+        }
+      });
+    }
+  }
+
+  async function togglePictureInPicture() {
+    const video = nativeVideoRef.current;
+    const player = playerRef.current;
+    const webkitVideo = video as WebKitVideoElement | null;
+    const pipDocument = document as Document & { exitPictureInPicture?: () => Promise<void> };
+
+    try {
+      if (!video) throw new Error('Video element is not ready');
+      if (document.pictureInPictureElement === video) {
+        await pipDocument.exitPictureInPicture?.();
+        setPipActive(false);
+        return;
+      }
+      if (webkitVideo?.webkitPresentationMode === 'picture-in-picture') {
+        await webkitVideo.webkitSetPresentationMode?.('inline');
+        setPipActive(false);
+        return;
+      }
+
+      const pipVideo = video as HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> };
+      if (document.pictureInPictureEnabled && pipVideo.requestPictureInPicture && !video.disablePictureInPicture) {
+        await pipVideo.requestPictureInPicture();
+        setPipActive(true);
+        return;
+      }
+      if (webkitVideo?.webkitSupportsPresentationMode?.('picture-in-picture') && webkitVideo.webkitSetPresentationMode) {
+        await webkitVideo.webkitSetPresentationMode('picture-in-picture');
+        setPipActive(true);
+        return;
+      }
+      if (player) {
+        await player.enterPictureInPicture();
+        setPipActive(true);
+        return;
+      }
+
+      throw new Error('Picture-in-picture API is not supported');
+    } catch (err) {
+      setPipSupported(false);
+      onPipUnavailable();
+      onPlayerDiagnosticRef.current({
+        type: 'pip-error',
+        message: errorMessage(err),
+        details: {
+          error: errorMessage(err),
+          document_picture_in_picture_enabled: document.pictureInPictureEnabled,
+          has_document_picture_in_picture_element: Boolean(document.pictureInPictureElement),
+          has_video_request_picture_in_picture: Boolean((video as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null)?.requestPictureInPicture),
+          video_disable_picture_in_picture: Boolean(video?.disablePictureInPicture),
+          video_webkit_presentation_mode: webkitVideo?.webkitPresentationMode || '',
+          video_webkit_supports_picture_in_picture: Boolean(webkitVideo?.webkitSupportsPresentationMode?.('picture-in-picture')),
+          has_player: Boolean(player),
+          media_state: mediaSnapshot(video)
+        }
+      });
+    }
   }
 
   function handleLoadedMetadata(video: HTMLVideoElement) {
@@ -436,9 +936,15 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
       bgcolor: 'rgba(255,255,255,0.1)'
     }
   } as const;
+  const controlButtonSx = {
+    bgcolor: 'rgba(5,8,7,.72)',
+    color: '#fff',
+    '&:hover': { bgcolor: 'rgba(5,8,7,.88)' }
+  } as const;
 
   return (
     <Box
+      ref={shellRef}
       className="sakura-vidstack-shell"
       sx={{
         position: 'relative',
@@ -472,6 +978,9 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
         },
         '& media-community-skin [part="settings-menu"]': {
           display: 'none'
+        },
+        '& media-community-skin media-pip-button, & media-community-skin media-fullscreen-button': {
+          display: 'none'
         }
       }}
     >
@@ -484,15 +993,15 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
         load="eager"
         preload="metadata"
         playsinline
-        preferNativeHLS
-        autoplay={Boolean(src)}
+        preferNativeHLS={false}
+        autoplay={Boolean(playableSrc)}
         playbackRate={playbackRate}
         controls={false}
       >
         <MediaOutlet />
         <MediaCommunitySkin translations={translations} />
       </MediaPlayer>
-      {loading ? (
+      {loading || sourcePreparing ? (
         <Box
           sx={{
             position: 'absolute',
@@ -516,7 +1025,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
           top: 12,
           right: 12,
           zIndex: 30,
-          display: loading ? 'none' : 'flex',
+          display: loading || sourcePreparing ? 'none' : 'flex',
           alignItems: 'center',
           gap: 0.75
         }}
@@ -531,7 +1040,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
             setSpeedOpen(false);
           }}
           disabled={!profileOptions.length}
-          sx={{ bgcolor: 'rgba(5,8,7,.72)', color: '#fff', '&:hover': { bgcolor: 'rgba(5,8,7,.88)' } }}
+          sx={controlButtonSx}
         >
           {selectedProfileLabel}
         </Button>
@@ -544,7 +1053,7 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
             setProfileOpen(false);
             setModeOpen(false);
           }}
-          sx={{ bgcolor: 'rgba(5,8,7,.72)', color: '#fff', '&:hover': { bgcolor: 'rgba(5,8,7,.88)' } }}
+          sx={controlButtonSx}
         >
           {playbackRate}x
         </Button>
@@ -557,22 +1066,30 @@ export const VidstackVideoPlayer = forwardRef<HTMLVideoElement | null, VidstackV
             setProfileOpen(false);
             setSpeedOpen(false);
           }}
-          sx={{ bgcolor: 'rgba(5,8,7,.72)', color: '#fff', '&:hover': { bgcolor: 'rgba(5,8,7,.88)' } }}
+          sx={controlButtonSx}
         >
           {playbackModeLabel(playbackMode, t)}
         </Button>
-        {!pipSupported ? (
-          <Tooltip title={t('player.pipUnsupported')}>
-            <IconButton
-              size="small"
-              onClick={onPipUnavailable}
-              aria-label={t('player.mediaEnterPip')}
-              sx={{ bgcolor: 'rgba(5,8,7,.72)', color: '#fff', '&:hover': { bgcolor: 'rgba(5,8,7,.88)' } }}
-            >
-              <PictureInPicture size={17} />
-            </IconButton>
-          </Tooltip>
-        ) : null}
+        <Tooltip title={fullscreenSupported ? (fullscreenActive ? t('player.mediaExitFullscreen') : t('player.mediaEnterFullscreen')) : t('player.fullscreenUnsupported')}>
+          <IconButton
+            size="small"
+            onClick={() => void toggleFullscreen()}
+            aria-label={fullscreenActive ? t('player.mediaExitFullscreen') : t('player.mediaEnterFullscreen')}
+            sx={controlButtonSx}
+          >
+            {fullscreenActive ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+          </IconButton>
+        </Tooltip>
+        <Tooltip title={pipSupported ? (pipActive ? t('player.mediaExitPip') : t('player.mediaEnterPip')) : t('player.pipUnsupported')}>
+          <IconButton
+            size="small"
+            onClick={() => void togglePictureInPicture()}
+            aria-label={pipActive ? t('player.mediaExitPip') : t('player.mediaEnterPip')}
+            sx={controlButtonSx}
+          >
+            {pipActive ? <PictureInPicture2 size={17} /> : <PictureInPicture size={17} />}
+          </IconButton>
+        </Tooltip>
       </Box>
       {profileOpen ? (
         <Box sx={menuSx} role="menu" aria-label={t('player.profile')}>

@@ -28,11 +28,13 @@ Playback contexts:
 - If profile loading has not completed, the player should show a profile-loading state and avoid mounting the video element. If loading fails, it can use a concrete fallback from video summary fields or `original`, but it should still not create a playback URL without `profile`.
 - The visual player is `components/VidstackVideoPlayer.tsx`, backed by Vidstack and the existing WebView/HTML5 video engine.
 - Vidstack is a UI/control-layer change only. It does not add codec support beyond what the WebView can decode.
-- HLS profiles are loaded through Vidstack's HLS provider with the local `hls.js` dependency; Safari may use native HLS when available.
+- HLS profiles are loaded through Vidstack's HLS provider with the local `hls.js` dependency. The player sets `preferNativeHLS={false}` so HLS behavior is consistent in Wails/WebView instead of relying on native HLS when present.
+- Before passing an HLS source to Vidstack, `VidstackVideoPlayer` fetches the manifest, rewrites segment and URI attribute references to absolute URLs, ensures stored-video playlists include VOD markers (`#EXT-X-PLAYLIST-TYPE:VOD` and `#EXT-X-ENDLIST`), and plays the normalized manifest through a blob URL. The original backend URL remains the diagnostic playback URL.
+- HLS diagnostics should log manifest normalization, hls.js fatal/non-fatal errors, and media `duration` / `seekable` / `buffered` / `currentTime` / `readyState` state to the developer log. These diagnostics must redact `access_token`.
 - Playback speed belongs inside the player component and uses the fixed list `0.5 / 0.75 / 1 / 1.25 / 1.5 / 2`.
 - Playback profile switching belongs inside the player component. It should clear stale media diagnostics, switch to the selected explicit profile URL, and restore the previous playback position plus play/pause state when possible.
 - Playback mode switching belongs inside the player component and supports single, single-loop, and playlist modes.
-- Vidstack controls should include volume, mute, picture-in-picture, and fullscreen.
-- Fullscreen should target only the player shell, not the right-side queue.
-- If picture-in-picture is unsupported by the current WebView/system, clicking the fallback PIP control should show a user-facing error notice without breaking normal playback.
+- Vidstack controls should include volume and mute from the community skin. Picture-in-picture and fullscreen use app-owned buttons in `VidstackVideoPlayer`; the built-in community-skin PIP/fullscreen buttons are hidden so capability detection, fallback behavior, and logging remain consistent.
+- Fullscreen should target only the player shell, not the right-side queue. The app-owned fullscreen button tries the standard Fullscreen API first, then WebKit/provider fallbacks, and records failures to the developer log.
+- If picture-in-picture is unsupported by the current WebView/system, clicking the PIP control should show a user-facing error notice without breaking normal playback. The app-owned PIP button tries standard Picture-in-Picture, then WebKit presentation mode, then Vidstack provider fallback, and records failures to the developer log.
 - Favorite toggles in the player should use shared `FavoriteButton` local feedback instead of the global top alert.

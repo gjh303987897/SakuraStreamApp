@@ -36,7 +36,7 @@ import { CoverImage } from '../components/CoverImage';
 import { AddToPlaylistDialog } from '../components/AddToPlaylistDialog';
 import { FavoriteButton } from '../components/FavoriteButton';
 import { VidstackVideoPlayer } from '../components/VidstackVideoPlayer';
-import type { PlaybackMode, VidstackProfileOption, VidstackVideoRenderIssue } from '../components/VidstackVideoPlayer';
+import type { PlaybackMode, VidstackPlayerDiagnostic, VidstackProfileOption, VidstackVideoRenderIssue } from '../components/VidstackVideoPlayer';
 import { useI18n } from '../i18n/I18nContext';
 import { listItemMotionSx, pageEnterSx } from '../lib/motion';
 
@@ -619,6 +619,36 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
     setMediaError({ message: messageText });
   }
 
+  async function handlePlayerDiagnostic(diagnostic: VidstackPlayerDiagnostic) {
+    if (!currentVideo || !selectedProfile) return;
+    const selectedKind = profileKindFor(selectedProfile);
+    const fatal = diagnostic.details.fatal;
+    const level = diagnostic.type.endsWith('error') || (diagnostic.type === 'hls-error' && fatal !== false) ? 'error' : 'info';
+    await localApi
+      .addErrorLog({
+        source: 'player',
+        level,
+        message: diagnostic.message || t('player.diagnosticMessage'),
+        platform: currentVideo.platform,
+        video_vid: currentVideo.vid,
+        profile: selectedProfile,
+        details_json: JSON.stringify({
+          type: 'player-diagnostic',
+          diagnostic_type: diagnostic.type,
+          diagnostic_message: diagnostic.message || '',
+          platform: currentVideo.platform,
+          video_vid: currentVideo.vid,
+          title: currentVideo.title,
+          storage_status: currentVideo.storage_status,
+          profile: selectedProfile,
+          playback_kind: selectedKind,
+          playback_url: redactURL(playUrl || api.playbackURL(currentVideo.platform, currentVideo.vid, selectedProfile, selectedKind)),
+          diagnostic: diagnostic.details
+        })
+      })
+      .catch(() => undefined);
+  }
+
   if (loading) return <LoadingView labelKey="player.loading" />;
   if (error) return <ErrorView message={error} onRetry={() => void reload()} />;
   if (!currentVideo || !playlistVideos.length) return <EmptyView title={t('player.emptyTitle')} />;
@@ -687,6 +717,8 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
             onCanPlay={() => setMediaError(null)}
             onVideoRenderIssue={(issue) => void handleVideoRenderIssue(issue)}
             onPipUnavailable={() => showMessage(t('player.pipUnsupported'), 'error')}
+            onFullscreenUnavailable={() => showMessage(t('player.fullscreenUnsupported'), 'error')}
+            onPlayerDiagnostic={(diagnostic) => void handlePlayerDiagnostic(diagnostic)}
             t={t}
           />
         </Paper>

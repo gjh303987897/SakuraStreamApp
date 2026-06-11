@@ -38,6 +38,22 @@ video {
   background: #050807;
 }
 
+.sakura-vidstack-shell:fullscreen,
+.sakura-vidstack-shell:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+}
+
+.sakura-vidstack-shell:fullscreen media-player,
+.sakura-vidstack-shell:-webkit-full-screen media-player {
+  width: 100vw;
+  height: 100vh;
+}
+
+.sakura-vidstack-shell::backdrop {
+  background: #050807;
+}
+
 .sakura-vidstack-shell:fullscreen .sakura-vidstack-inline-controls,
 .sakura-vidstack-shell:-webkit-full-screen .sakura-vidstack-inline-controls {
   top: 18px;
