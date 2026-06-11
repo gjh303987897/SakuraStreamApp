@@ -10,6 +10,7 @@ Reusable UI and utility code includes:
 - `components/FavoriteButton.tsx`
 - `components/AddToPlaylistDialog.tsx`
 - `components/ErrorBoundary.tsx`
+- `components/VidstackVideoPlayer.tsx`
 - `lib/collection.ts`
 - `lib/motion.ts`
 - `lib/playbackProfiles.ts`
@@ -27,6 +28,7 @@ Reusable UI and utility code includes:
 - Use `VideoCard` for normal video-list rows.
 - Use `FavoriteButton` for all favorite toggle buttons. It owns the heart animation, short floating status, pending guard, and reduced-motion fallback; pages should only provide the async toggle and error handling.
 - Use `AddToPlaylistDialog` for all "add video to local playlist" flows. It normalizes playlist arrays and handles create-and-add in one reusable dialog.
+- Use `VidstackVideoPlayer` for the player surface. It owns Vidstack setup, media event binding, speed controls, profile menu, playback mode menu, PIP fallback behavior, and profile-switch position restoration.
 - Prefer i18n keys in shared components when the component owns a label, tooltip, empty copy, or fallback copy.
 - Developer-only UI such as the logs navigation item and logs page must be hidden unless the local developer mode setting is enabled.
 - Detailed technical errors should be routed to the local developer log instead of being rendered in normal user-facing components.

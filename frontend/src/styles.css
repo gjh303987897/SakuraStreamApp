@@ -17,6 +17,33 @@ video {
   background: #050807;
 }
 
+.sakura-vidstack-shell media-player {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.sakura-vidstack-shell media-outlet {
+  height: 100%;
+  background: #050807;
+}
+
+.sakura-vidstack-shell video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.sakura-vidstack-shell:fullscreen {
+  background: #050807;
+}
+
+.sakura-vidstack-shell:fullscreen .sakura-vidstack-inline-controls,
+.sakura-vidstack-shell:-webkit-full-screen .sakura-vidstack-inline-controls {
+  top: 18px;
+  right: 18px;
+}
+
 .drag-handle {
   cursor: grab;
 }
@@ -24,4 +51,3 @@ video {
 .dragging {
   opacity: 0.5;
 }
-

@@ -8,6 +8,7 @@ import type {
   Platform,
   User,
   VideoProfile,
+  VideoProfileKind,
   YTBSpiderVideo,
   YTBStoredCreator
 } from '../types';
@@ -243,11 +244,31 @@ export const api = {
         : `/api/v1/admin/ytb/stored/videos/${encodeURIComponent(videoVid)}/play`;
     return mediaURL(path, { profile });
   },
+  hlsPlaylistURL(platform: Platform, videoVid: string, profile: string) {
+    const path =
+      platform === 'bilibili'
+        ? `/api/v1/admin/bilibili/stored/videos/${encodeURIComponent(videoVid)}/hls/${encodeURIComponent(profile)}/playlist.m3u8`
+        : `/api/v1/admin/ytb/stored/videos/${encodeURIComponent(videoVid)}/hls/${encodeURIComponent(profile)}/playlist.m3u8`;
+    return mediaURL(path);
+  },
+  playbackURL(platform: Platform, videoVid: string, profile: string, kind: VideoProfileKind) {
+    return kind === 'hls' ? api.hlsPlaylistURL(platform, videoVid, profile) : api.playURL(platform, videoVid, profile);
+  },
   probePlayURL(platform: Platform, videoVid: string, profile?: string) {
     const path =
       platform === 'bilibili'
         ? `/api/v1/admin/bilibili/stored/videos/${encodeURIComponent(videoVid)}/play`
         : `/api/v1/admin/ytb/stored/videos/${encodeURIComponent(videoVid)}/play`;
     return probeMediaURL(path, { profile });
+  },
+  probeHlsPlaylistURL(platform: Platform, videoVid: string, profile: string) {
+    const path =
+      platform === 'bilibili'
+        ? `/api/v1/admin/bilibili/stored/videos/${encodeURIComponent(videoVid)}/hls/${encodeURIComponent(profile)}/playlist.m3u8`
+        : `/api/v1/admin/ytb/stored/videos/${encodeURIComponent(videoVid)}/hls/${encodeURIComponent(profile)}/playlist.m3u8`;
+    return probeMediaURL(path);
+  },
+  probePlaybackURL(platform: Platform, videoVid: string, profile: string, kind: VideoProfileKind) {
+    return kind === 'hls' ? api.probeHlsPlaylistURL(platform, videoVid, profile) : api.probePlayURL(platform, videoVid, profile);
   }
 };

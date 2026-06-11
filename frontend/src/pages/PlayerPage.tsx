@@ -4,18 +4,13 @@ import {
   Alert,
   Box,
   Button,
-  CircularProgress,
   IconButton,
-  MenuItem,
   Paper,
-  Select,
   Stack,
-  ToggleButton,
-  ToggleButtonGroup,
   Tooltip,
   Typography
 } from '@mui/material';
-import { ArrowLeft, ListPlus, Repeat1, SkipForward } from 'lucide-react';
+import { ArrowLeft, ListPlus, SkipForward } from 'lucide-react';
 import type { LibraryVideo, PlaybackSource, Platform, VideoProfile, VideoRef } from '../types';
 import {
   platformLabel,
@@ -28,16 +23,22 @@ import { localApi } from '../lib/local';
 import { asArray } from '../lib/collection';
 import { visibleVideos } from '../lib/privacy';
 import { formatDate } from '../lib/format';
-import { fallbackPlaybackProfileForVideo, selectPlaybackProfile } from '../lib/playbackProfiles';
+import {
+  fallbackPlaybackProfileForVideo,
+  nextPlaybackProfile,
+  playbackProfileKind,
+  parseAvailableProfileKeys,
+  selectPlaybackProfile
+} from '../lib/playbackProfiles';
 import { useAsync } from '../hooks/useAsync';
 import { EmptyView, ErrorView, LoadingView } from '../components/StatusView';
 import { CoverImage } from '../components/CoverImage';
 import { AddToPlaylistDialog } from '../components/AddToPlaylistDialog';
 import { FavoriteButton } from '../components/FavoriteButton';
+import { VidstackVideoPlayer } from '../components/VidstackVideoPlayer';
+import type { PlaybackMode, VidstackProfileOption, VidstackVideoRenderIssue } from '../components/VidstackVideoPlayer';
 import { useI18n } from '../i18n/I18nContext';
 import { listItemMotionSx, pageEnterSx } from '../lib/motion';
-
-type PlaybackMode = 'single' | 'single-loop' | 'playlist';
 
 interface PlaybackContext {
   title: string;
@@ -58,6 +59,13 @@ interface ProfileState {
   current: string;
   selected: string;
   profiles: VideoProfile[];
+}
+
+interface PendingProfileRestore {
+  videoKey: string;
+  profile: string;
+  currentTime: number;
+  wasPlaying: boolean;
 }
 
 function isPlatform(value: string | undefined): value is Platform {
@@ -110,6 +118,10 @@ function formatBitrate(value: number) {
 
 function profileDisplayName(profile: string, t: (key: string, vars?: Record<string, string | number>) => string, fallbackLabel = '') {
   switch (profile) {
+    case 'h265-hls':
+      return t('player.profileH265Hls');
+    case 'h264-hls':
+      return t('player.profileH264Hls');
     case 'h265-mp4':
       return t('player.profileH265');
     case 'h264-mp4':
@@ -121,12 +133,8 @@ function profileDisplayName(profile: string, t: (key: string, vars?: Record<stri
   }
 }
 
-function profileLabel(profile: VideoProfile, currentProfile: string, t: (key: string, vars?: Record<string, string | number>) => string) {
-  const base = profileDisplayName(profile.profile, t, profile.label);
-  const resolution = profile.width && profile.height ? `${profile.width}x${profile.height}` : '-';
-  const codec = [profile.video_codec, profile.audio_codec].filter(Boolean).join('/') || '-';
-  const meta = t('player.profileMeta', { codec, resolution, bitrate: formatBitrate(profile.bit_rate) });
-  return `${base}${profile.profile === currentProfile ? ` (${t('player.profileCurrent')})` : ''} · ${meta}`;
+function isH265HlsProfile(profile: string) {
+  return profile === 'h265-hls';
 }
 
 async function loadPrivacyVideos() {
@@ -163,6 +171,7 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
   const [playbackRate, setPlaybackRate] = useState(1);
   const [mode, setMode] = useState<PlaybackMode>('playlist');
   const [message, setMessage] = useState('');
+  const [messageSeverity, setMessageSeverity] = useState<'info' | 'error'>('info');
   const [playlistVideo, setPlaylistVideo] = useState<VideoRef | null>(null);
   const [favorite, setFavorite] = useState(false);
   const [mediaError, setMediaError] = useState<MediaErrorState | null>(null);
@@ -175,6 +184,8 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
     selected: '',
     profiles: []
   });
+  const failedProfilesRef = useRef<Record<string, string[]>>({});
+  const pendingProfileRestoreRef = useRef<PendingProfileRestore | null>(null);
 
   const routeVideoId = params.videoId || '';
 
@@ -252,6 +263,38 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
     : '';
   const profileOptions = profileState.videoKey === currentVideoKey ? profileState.profiles : [];
   const selectedProfileMissing = Boolean(selectedProfile && !profileOptions.some((profile) => profile.profile === selectedProfile));
+  function profileKindFor(profile: string) {
+    const option = profileOptions.find((item) => item.profile === profile);
+    return playbackProfileKind(profile, option?.kind);
+  }
+  const playerProfileOptions = useMemo<VidstackProfileOption[]>(() => {
+    const options = profileOptions.map((profile) => {
+      const label = profileDisplayName(profile.profile, t, profile.label);
+      const resolution = profile.width && profile.height ? `${profile.width}x${profile.height}` : '-';
+      const codec = [profile.video_codec, profile.audio_codec].filter(Boolean).join('/') || '-';
+      const kind = playbackProfileKind(profile.profile, profile.kind);
+      const meta = [kind === 'hls' ? t('player.profileKindHls') : t('player.profileKindFile'), codec, resolution, formatBitrate(profile.bit_rate)];
+      if (kind === 'hls' && profile.segment_count) {
+        meta.push(t('player.profileSegments', { count: profile.segment_count }));
+      }
+      return {
+        value: profile.profile,
+        label: profile.profile === profileState.current ? `${label} (${t('player.profileCurrent')})` : label,
+        detail: meta.join(' · ')
+      };
+    });
+    if (selectedProfileMissing) {
+      return [
+        {
+          value: selectedProfile,
+          label: profileDisplayName(selectedProfile, t),
+          detail: playbackProfileKind(selectedProfile) === 'hls' ? t('player.profileKindHls') : t('player.profileKindFile')
+        },
+        ...options
+      ];
+    }
+    return options;
+  }, [profileOptions, profileState.current, selectedProfile, selectedProfileMissing, t]);
 
   useEffect(() => {
     if (routeVideoId) {
@@ -261,8 +304,14 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
 
   useEffect(() => {
     setMessage('');
+    setMessageSeverity('info');
     setMediaError(null);
+    pendingProfileRestoreRef.current = null;
   }, [source, routeVideoId]);
+
+  useEffect(() => {
+    pendingProfileRestoreRef.current = null;
+  }, [currentVideoKey]);
 
   useEffect(() => {
     let alive = true;
@@ -348,6 +397,26 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
   }, [currentVideo]);
 
   async function onLoadedMetadata() {
+    const restore = pendingProfileRestoreRef.current;
+    const element = videoRef.current;
+    if (restore && element && restore.videoKey === currentVideoKey && restore.profile === selectedProfile) {
+      const targetTime = Number.isFinite(element.duration)
+        ? Math.min(restore.currentTime, Math.max(element.duration - 0.25, 0))
+        : restore.currentTime;
+      if (targetTime > 0) {
+        try {
+          element.currentTime = targetTime;
+        } catch {
+          // Some media streams do not allow seeking before they can play.
+        }
+      }
+      if (restore.wasPlaying) {
+        void element.play().catch(() => undefined);
+      } else {
+        element.pause();
+      }
+      pendingProfileRestoreRef.current = null;
+    }
     if (!currentVideo || data?.privacy) return;
     await localApi.recordHistory(videoRefFromLibraryVideo(currentVideo, api.coverPath(currentVideo.platform, currentVideo.vid)), videoRef.current?.currentTime ?? 0).catch(() => undefined);
   }
@@ -359,7 +428,7 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
       setSelectedVideoId(next.vid);
       return;
     }
-    setMessage(t('player.atEnd'));
+    showMessage(t('player.atEnd'), 'info');
   }
 
   function onEnded() {
@@ -383,21 +452,72 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
     return localApi.toggleFavorite(videoRefFromLibraryVideo(currentVideo, api.coverPath(currentVideo.platform, currentVideo.vid)));
   }
 
+  function showMessage(text: string, severity: 'info' | 'error' = 'info') {
+    setMessage(text);
+    setMessageSeverity(severity);
+  }
+
+  function changeProfile(profile: string) {
+    setMediaError(null);
+    setProfileState((prev) => ({ ...prev, videoKey: currentVideoKey, notice: '', selected: profile }));
+  }
+
+  function currentFallbackProfiles(video: LibraryVideo) {
+    if (profileState.videoKey === currentVideoKey && profileState.profiles.length) {
+      return profileState.profiles;
+    }
+    return parseAvailableProfileKeys(video.available_video_profiles).map((profile) => ({ profile }));
+  }
+
+  function rememberFailedProfile(videoKey: string, profile: string) {
+    const failed = failedProfilesRef.current[videoKey] || [];
+    if (profile && !failed.includes(profile)) {
+      failedProfilesRef.current = {
+        ...failedProfilesRef.current,
+        [videoKey]: [...failed, profile]
+      };
+    }
+  }
+
+  async function probePlayback(profile: string) {
+    let probe = null;
+    let probeError = '';
+    if (!currentVideo) {
+      return { probe, probeError };
+    }
+    try {
+      probe = await api.probePlaybackURL(currentVideo.platform, currentVideo.vid, profile, profileKindFor(profile));
+    } catch (err) {
+      probeError = err instanceof Error ? err.message : t('player.probeFailed');
+    }
+    return { probe, probeError };
+  }
+
+  function serializeProbe(probe: Awaited<ReturnType<typeof api.probePlaybackURL>> | null) {
+    return probe
+      ? {
+          url: redactURL(probe.url),
+          status: probe.status,
+          ok: probe.ok,
+          content_type: probe.contentType,
+          content_range: probe.contentRange,
+          accept_ranges: probe.acceptRanges,
+          content_length: probe.contentLength,
+          message: probe.message
+        }
+      : null;
+  }
+
   async function handleMediaError() {
     if (!currentVideo) return;
     const element = videoRef.current;
     const nativeError = element?.error;
     const code = nativeError?.code ?? 0;
-    const messageText = t('player.mediaErrorSimple');
+    const selectedKind = profileKindFor(selectedProfile);
+    const messageText = isH265HlsProfile(selectedProfile) ? t('player.h265HlsUnsupported') : t('player.mediaErrorSimple');
     setMediaError({ message: messageText });
 
-    let probe = null;
-    let probeError = '';
-    try {
-      probe = await api.probePlayURL(currentVideo.platform, currentVideo.vid, selectedProfile);
-    } catch (err) {
-      probeError = err instanceof Error ? err.message : t('player.probeFailed');
-    }
+    const { probe, probeError } = await probePlayback(selectedProfile);
 
     await localApi
       .addErrorLog({
@@ -417,23 +537,86 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
           title: currentVideo.title,
           storage_status: currentVideo.storage_status,
           profile: selectedProfile,
+          playback_kind: selectedKind,
           playback_url: redactURL(playUrl),
-          probe: probe
-            ? {
-                url: redactURL(probe.url),
-                status: probe.status,
-                ok: probe.ok,
-                content_type: probe.contentType,
-                content_range: probe.contentRange,
-                accept_ranges: probe.acceptRanges,
-                content_length: probe.contentLength,
-                message: probe.message
-              }
-            : null,
+          probe: serializeProbe(probe),
           probe_error: probeError
         })
       })
       .catch(() => undefined);
+  }
+
+  async function handleVideoRenderIssue(issue: VidstackVideoRenderIssue) {
+    if (!currentVideo || !selectedProfile) return;
+    const videoKey = currentVideoKey;
+    const element = videoRef.current;
+    rememberFailedProfile(videoKey, selectedProfile);
+
+    const failedProfiles = failedProfilesRef.current[videoKey] || [];
+    const fallbackProfiles = currentFallbackProfiles(currentVideo);
+    const nextProfile = nextPlaybackProfile(fallbackProfiles, profileState.current || currentVideo.current_video_profile || '', failedProfiles);
+    const selectedKind = profileKindFor(selectedProfile);
+    const messageText = isH265HlsProfile(selectedProfile) ? t('player.h265HlsUnsupported') : t('player.mediaErrorSimple');
+    const { probe, probeError } = await probePlayback(selectedProfile);
+
+    await localApi
+      .addErrorLog({
+        source: 'player',
+        level: 'error',
+        message: messageText,
+        platform: currentVideo.platform,
+        video_vid: currentVideo.vid,
+        profile: selectedProfile,
+        details_json: JSON.stringify({
+          type: 'video-render-issue',
+          render_issue: issue.type,
+          platform: currentVideo.platform,
+          video_vid: currentVideo.vid,
+          title: currentVideo.title,
+          storage_status: currentVideo.storage_status,
+          profile: selectedProfile,
+          playback_kind: selectedKind,
+          next_profile: nextProfile,
+          failed_profiles: failedProfiles,
+          available_profiles: fallbackProfiles.map((profile) => profile.profile).filter(Boolean),
+          playback_url: redactURL(api.playbackURL(currentVideo.platform, currentVideo.vid, selectedProfile, selectedKind)),
+          media_state: {
+            ready_state: issue.readyState,
+            network_state: issue.networkState,
+            current_time: issue.currentTime,
+            duration: issue.duration,
+            video_width: issue.videoWidth,
+            video_height: issue.videoHeight,
+            paused: issue.paused,
+            ended: issue.ended,
+            muted: issue.muted,
+            volume: issue.volume
+          },
+          probe: serializeProbe(probe),
+          probe_error: probeError
+        })
+      })
+      .catch(() => undefined);
+
+    if (nextProfile) {
+      pendingProfileRestoreRef.current = {
+        videoKey,
+        profile: nextProfile,
+        currentTime: element?.currentTime ?? issue.currentTime,
+        wasPlaying: Boolean(element && !element.paused && !element.ended)
+      };
+      setMediaError(null);
+      setProfileState((prev) => ({
+        ...prev,
+        videoKey,
+        notice: '',
+        selected: nextProfile
+      }));
+      showMessage(t('player.profileAutoFallback', { selected: profileDisplayName(nextProfile, t) }), 'info');
+      return;
+    }
+
+    setMediaError({ message: messageText });
   }
 
   if (loading) return <LoadingView labelKey="player.loading" />;
@@ -441,7 +624,8 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
   if (!currentVideo || !playlistVideos.length) return <EmptyView title={t('player.emptyTitle')} />;
 
   const profileReady = profileState.videoKey === currentVideoKey && !profileState.loading && Boolean(selectedProfile);
-  const playUrl = profileReady ? api.playURL(currentVideo.platform, currentVideo.vid, selectedProfile) : '';
+  const selectedProfileKind = profileKindFor(selectedProfile);
+  const playUrl = profileReady ? api.playbackURL(currentVideo.platform, currentVideo.vid, selectedProfile, selectedProfileKind) : '';
 
   return (
     <Box sx={{ p: 2.5, display: 'grid', gap: 2, height: 'calc(100vh - 58px)', ...pageEnterSx }}>
@@ -457,44 +641,9 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
             {data?.title ?? ''} · {formatDate(currentVideo.upload_time)}
           </Typography>
         </Box>
-        <Select size="small" value={playbackRate} onChange={(event) => setPlaybackRate(Number(event.target.value))} sx={{ width: 112 }}>
-          {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
-            <MenuItem key={rate} value={rate}>
-              {rate}x
-            </MenuItem>
-          ))}
-        </Select>
-        <Select
-          size="small"
-          value={selectedProfile}
-          displayEmpty
-          disabled={profileState.loading || profileOptions.length === 0}
-          onChange={(event) => {
-            setMediaError(null);
-            setProfileState((prev) => ({ ...prev, videoKey: currentVideoKey, notice: '', selected: String(event.target.value) }));
-          }}
-          sx={{ minWidth: 220, maxWidth: 300 }}
-        >
-          <MenuItem value="">
-            {profileState.loading ? t('player.profileLoading') : t('player.profile')}
-          </MenuItem>
-          {selectedProfileMissing ? <MenuItem value={selectedProfile}>{profileDisplayName(selectedProfile, t)}</MenuItem> : null}
-          {profileOptions.map((profile) => (
-            <MenuItem key={profile.profile} value={profile.profile}>
-              {profileLabel(profile, profileState.current, t)}
-            </MenuItem>
-          ))}
-        </Select>
-        <ToggleButtonGroup size="small" exclusive value={mode} onChange={(_, value: PlaybackMode | null) => value && setMode(value)}>
-          <ToggleButton value="single">{t('player.single')}</ToggleButton>
-          <ToggleButton value="single-loop">
-            <Repeat1 size={16} />
-          </ToggleButton>
-          <ToggleButton value="playlist">{t('player.listMode')}</ToggleButton>
-        </ToggleButtonGroup>
       </Box>
       {message ? (
-        <Alert severity="info" onClose={() => setMessage('')}>
+        <Alert severity={messageSeverity} onClose={() => setMessage('')}>
           {message}
         </Alert>
       ) : null}
@@ -518,25 +667,28 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
       ) : null}
       <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 330px', gap: 2, minHeight: 0, flex: 1 }}>
         <Paper sx={{ bgcolor: '#050807', border: '1px solid #17201e', minHeight: 0, display: 'grid' }}>
-          {profileReady ? (
-            <video
-              ref={videoRef}
-              key={`${currentVideo.platform}:${currentVideo.vid}:${selectedProfile}`}
-              src={playUrl}
-              controls
-              autoPlay
-              onLoadedMetadata={() => void onLoadedMetadata()}
-              onEnded={onEnded}
-              onError={() => void handleMediaError()}
-              onCanPlay={() => setMediaError(null)}
-              style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-            />
-          ) : (
-            <Box sx={{ display: 'grid', placeItems: 'center', gap: 1.25, color: 'grey.400' }}>
-              <CircularProgress size={28} color="inherit" />
-              <Typography variant="body2">{t('player.profileLoading')}</Typography>
-            </Box>
-          )}
+          <VidstackVideoPlayer
+            ref={videoRef}
+            src={playUrl}
+            sourceType={selectedProfileKind}
+            title={currentVideo.title}
+            videoKey={currentVideoKey}
+            loading={!profileReady}
+            playbackRate={playbackRate}
+            playbackMode={mode}
+            selectedProfile={selectedProfile}
+            profileOptions={playerProfileOptions}
+            onPlaybackRateChange={setPlaybackRate}
+            onPlaybackModeChange={setMode}
+            onProfileChange={changeProfile}
+            onLoadedMetadata={() => void onLoadedMetadata()}
+            onEnded={onEnded}
+            onError={() => void handleMediaError()}
+            onCanPlay={() => setMediaError(null)}
+            onVideoRenderIssue={(issue) => void handleVideoRenderIssue(issue)}
+            onPipUnavailable={() => showMessage(t('player.pipUnsupported'), 'error')}
+            t={t}
+          />
         </Paper>
         <Paper sx={{ border: '1px solid', borderColor: 'divider', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
           <Box sx={{ p: 1.5, borderBottom: '1px solid', borderColor: 'divider', display: 'flex', gap: 0.5, alignItems: 'center' }}>
@@ -547,7 +699,7 @@ export function PlayerPage({ source }: { source: PlaybackSource }) {
               active={favorite}
               onToggle={toggleFavorite}
               onToggled={setFavorite}
-              onError={(err) => setMessage(err instanceof Error ? err.message : t('common.failed'))}
+              onError={(err) => showMessage(err instanceof Error ? err.message : t('common.failed'), 'error')}
             />
             <Tooltip title={t('playlist.addTitle')}>
               <IconButton

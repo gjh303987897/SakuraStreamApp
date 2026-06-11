@@ -1,8 +1,9 @@
-import type { LibraryVideo } from '../types';
+import type { LibraryVideo, VideoProfileKind } from '../types';
 import { asArray } from './collection';
 
 export interface PlaybackProfileCandidate {
   profile?: string | null;
+  kind?: VideoProfileKind | string | null;
 }
 
 export interface PlaybackProfileSelection {
@@ -13,10 +14,18 @@ export interface PlaybackProfileSelection {
 }
 
 export const DEFAULT_PLAYBACK_PROFILE = 'original';
-export const PLAYBACK_PROFILE_PRIORITY = ['h265-mp4', 'h264-mp4', DEFAULT_PLAYBACK_PROFILE] as const;
+export const PLAYBACK_PROFILE_PRIORITY = ['h264-hls', 'h264-mp4', 'h265-mp4', 'h265-hls', DEFAULT_PLAYBACK_PROFILE] as const;
 
 function normalizeProfile(value: string | null | undefined) {
   return (value || '').trim();
+}
+
+export function playbackProfileKind(profile: string | null | undefined, explicitKind?: string | null): VideoProfileKind {
+  return explicitKind === 'hls' || normalizeProfile(profile).endsWith('-hls') ? 'hls' : 'file';
+}
+
+export function isHlsPlaybackProfile(profile: string | null | undefined, explicitKind?: string | null) {
+  return playbackProfileKind(profile, explicitKind) === 'hls';
 }
 
 function profileFromUnknown(value: unknown) {
@@ -90,6 +99,39 @@ export function selectPlaybackProfile(
     fallback: false,
     source: requestedProfile ? 'backend-default' : 'default'
   };
+}
+
+export function orderedPlaybackProfileKeys(
+  candidates: PlaybackProfileCandidate[] | null | undefined,
+  currentProfile: string | null | undefined
+) {
+  const profiles = asArray(candidates)
+    .map((candidate) => normalizeProfile(candidate.profile))
+    .filter(Boolean);
+  const available = new Set(profiles);
+  const ordered: string[] = [];
+  const addProfile = (profile: string | null | undefined) => {
+    const normalized = normalizeProfile(profile);
+    if (!normalized || ordered.includes(normalized)) return;
+    if (profiles.length && !available.has(normalized)) return;
+    ordered.push(normalized);
+  };
+
+  addProfile(currentProfile);
+  if (profiles.length) {
+    PLAYBACK_PROFILE_PRIORITY.forEach(addProfile);
+    profiles.forEach(addProfile);
+  }
+  return ordered;
+}
+
+export function nextPlaybackProfile(
+  candidates: PlaybackProfileCandidate[] | null | undefined,
+  currentProfile: string | null | undefined,
+  failedProfiles: string[] | null | undefined
+) {
+  const failed = new Set(asArray(failedProfiles).map(normalizeProfile).filter(Boolean));
+  return orderedPlaybackProfileKeys(candidates, currentProfile).find((profile) => !failed.has(profile)) || '';
 }
 
 export function fallbackPlaybackProfileForVideo(video: LibraryVideo) {

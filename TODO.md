@@ -31,14 +31,15 @@
 当前仓库内也保留了一份后端文档副本：
 
 - `./serverDOCS/docsV1/**`：旧版接口文档。
-- `./serverDOCS/docsV2/**`：新版接口文档，新增转码和多播放版本能力。
-- `./serverDOCS/docsV2/API/auth.md`
-- `./serverDOCS/docsV2/API/bilibili.md`
-- `./serverDOCS/docsV2/API/ytb.md`
-- `./serverDOCS/docsV2/API/transcoding.md`
-- `./serverDOCS/docsV2/components/transcoding.md`
+- `./serverDOCS/docsV2/**`：新增转码和多播放版本能力的接口文档。
+- `./serverDOCS/docsV3/**`：当前接口文档，新增 HLS profile、manifest 和 segment 播放能力。
+- `./serverDOCS/docsV3/API/auth.md`
+- `./serverDOCS/docsV3/API/bilibili.md`
+- `./serverDOCS/docsV3/API/ytb.md`
+- `./serverDOCS/docsV3/API/transcoding.md`
+- `./serverDOCS/docsV3/components/transcoding.md`
 
-后续修改接口调用、鉴权、视频播放、封面加载、视频库数据结构前，必须优先查阅 `./serverDOCS/docsV2` 中对应文档；需要确认历史差异时再对比 `./serverDOCS/docsV1`。
+后续修改接口调用、鉴权、视频播放、封面加载、视频库数据结构前，必须优先查阅 `./serverDOCS/docsV3` 中对应文档；需要确认历史差异时再对比 `./serverDOCS/docsV2` / `./serverDOCS/docsV1`。
 
 ## 后续开发流程约束
 
@@ -120,7 +121,7 @@
      - 对可播放与不可播放样本分别检查网络响应状态、`Content-Type`、`Content-Range`、文件扩展名和浏览器 media error code，但这些信息只在开发者日志中查看。
      - 如确认是编码兼容问题，前端只显示简洁格式不支持提示；后端是否需要转码能力另行记录，不在前端擅自修改。
      - 不得修改后端；如需确认接口行为，先查 `./serverDOCS`，再只读后端源码。
-   - 当前进展：已删除播放器页面中面向普通用户的 `MediaError`、播放 URL、响应状态和响应头等详细展示；播放失败时只显示简洁的不支持格式提示。播放器仍会通过 `api.probePlayURL()` 收集响应状态、`Content-Type`、`Content-Range`、`Accept-Ranges`、`Content-Length` 和后端错误消息，并把这些技术信息写入隐藏开发者日志。
+   - 当前进展：已删除播放器页面中面向普通用户的 `MediaError`、播放 URL、响应状态和响应头等详细展示；播放失败时只显示简洁的不支持格式提示。播放器通过 `api.probePlaybackURL()` 按当前 profile 类型探测 `/play` 或 HLS manifest，收集响应状态、`Content-Type`、`Content-Range`、`Accept-Ranges`、`Content-Length` 和后端错误消息，并把这些技术信息写入隐藏开发者日志。
    - 2026-06-09 用户提供的不可播放样本：
      - 平台：Bilibili
      - `vid`：`321583373262786560`
@@ -140,7 +141,11 @@
      - 新增普通用户可访问的 profile 列表接口：
        - `GET /api/v1/admin/bilibili/stored/videos/{vid}/profiles`
        - `GET /api/v1/admin/ytb/stored/videos/{vid}/profiles`
-   - 当前进展：前端已接入 V2 profile 列表接口，播放器顶部新增“播放版本”选择；播放 URL 和诊断探测都会携带用户选择的 `profile`。如果后端返回 `h264-mp4` 等兼容版本，用户可直接切换播放版本。诊断探测结果已从播放器页面转移到隐藏开发者日志。
+   - 2026-06-11 后端 V3 变更：
+     - 新增 `h264-hls`、`h265-hls` profile。
+     - profile 响应新增 `kind`、`segment_dir`、`segment_count`。
+     - `kind=file` 继续走 `/play?profile=...`；`kind=hls` 走 `/hls/{profile}/playlist.m3u8` 和 manifest 内的 segment API。
+   - 当前进展：前端已接入 V3 profile 列表和 HLS 播放规则，播放器顶部“播放版本”会显示 HLS/file 类型；播放 URL 和诊断探测都会携带用户选择的 `profile` 并根据 `kind` 选择 `/play` 或 HLS manifest。诊断探测结果已从播放器页面转移到隐藏开发者日志。
 
 ### P1 新增能力
 
@@ -178,19 +183,67 @@
    - 要求：前端必须在播放前根据后端 profile 列表选择一个具体 profile，并在播放 URL 中显式传递 `profile`。
    - 固定优先级：
      - 第一优先：后端默认，即 profile 列表接口返回且确实可用的 `current_profile`。
-     - 第二优先：`h265-mp4`。
+     - 第二优先：`h264-hls`。
      - 第三优先：`h264-mp4`。
+     - 第四优先：`h265-mp4`。
+     - 第五优先：`h265-hls`。
      - 兜底：`original` 或 profile 列表中的第一个可用版本。
    - UI 文案使用友好名称：
      - `current_profile`：后端默认。
      - `h265-mp4`：H.265。
      - `h264-mp4`：H.264。
+     - `h265-hls`：H.265 HLS。
+     - `h264-hls`：H.264 HLS。
      - `original`：原始文件。
    - 播放器仍允许用户在当前页面临时切换播放版本；临时选择只影响当前播放页面/当前视频，不保存为设置。
    - 如果按固定顺序发生回退，可以显示轻提示；但不提供关闭该提示的设置项。
-   - 当前进展：已新增 `frontend/src/lib/playbackProfiles.ts` 和 `docs/frontend/playback-profiles.md`；播放器会先读取 profile 列表，按后端默认、`h265-mp4`、`h264-mp4`、`original`、首个可用版本的顺序选择，并始终调用带具体 `profile` 的播放 URL 和诊断 URL。列表加载完成前不会挂载 `<video>` 或创建播放 URL；列表加载失败时才使用视频摘要字段或 `original` 作为明确兜底 profile。
+   - 当前进展：已新增 `frontend/src/lib/playbackProfiles.ts` 和 `docs/frontend/playback-profiles.md`；播放器会先读取 profile 列表，按后端默认、`h264-hls`、`h264-mp4`、`h265-mp4`、`h265-hls`、`original`、首个可用版本的顺序选择，并始终调用带具体 `profile` 和 `kind` 的播放 URL 与诊断 URL。列表加载完成前不会挂载播放器源或创建播放 URL；列表加载失败时才使用视频摘要字段或 `original` 作为明确兜底 profile。
 
-5. 增加开发者模式与错误日志页面。
+5. 将前端播放器 UI 更换为 Vidstack。
+   - 目标：只更换前端播放器控制层和视觉体验，不更换播放器内核，不把该任务作为编码兼容性解决方案。
+   - 底层播放仍依赖 Wails WebView / HTML5 video；不支持的 codec 仍通过后端转码/profile 解决。
+   - 用 Vidstack 替换当前原生 `<video controls>` 控制条。
+   - 必须保留现有播放上下文能力：
+     - 从视频库、播放列表、喜爱、历史、隐私空间进入播放器。
+     - 播放历史写入和隐私空间不写历史。
+     - 播放失败简洁提示和开发者日志。
+     - profile 显式传参和诊断探测。
+   - 倍速播放移入播放器内部菜单，继续使用固定倍速：`0.5 / 0.75 / 1 / 1.25 / 1.5 / 2`。
+   - 视频版本切换移入播放器内部：
+     - 首选放入播放器设置菜单，显示为“播放版本”。
+     - 如果播放器默认设置菜单不适合扩展，接受在播放器控制层内做视觉一致的自定义按钮作为 fallback。
+     - 版本文案继续使用友好名称：后端默认、H.265、H.264、原始文件。
+   - 切换视频版本时必须尽量保持播放进度。
+     - 例如从 03:20 切换 H.265 到 H.264，应在新 profile 加载后回到 03:20。
+     - 尽量保持切换前的播放/暂停状态。
+   - 播放模式移入播放器内部：
+     - 单个播放。
+     - 单个循环。
+     - 列表播放。
+   - 启用播放器控制按钮：
+     - 音量调节。
+     - 静音。
+     - 画中画 PIP。
+     - 全屏。
+   - 全屏行为：
+     - 全屏只显示视频播放器本体。
+     - 右侧播放列表不进入全屏视图。
+   - PIP 行为：
+     - 如果当前 WebView/系统不支持 PIP，用户点击后弹出错误通知。
+     - 不因为 PIP 不可用而影响普通播放。
+   - 播放列表显示：
+     - 右侧播放列表仍保留在播放器页面常规布局中。
+     - 播放列表不属于播放器内部控件，仍由页面负责上下文导航。
+   - i18n 和主题：
+     - Vidstack 内部按钮、菜单、错误提示要支持中文和英文。
+     - Vidstack 样式要适配明亮/暗黑主题。
+   - 复用要求：
+     - 应封装播放器组件，例如 `VidstackVideoPlayer` 或同等职责组件。
+     - Vidstack 实例创建、事件绑定、销毁、profile 切换恢复进度等逻辑不应散落在页面中。
+     - 实现时同步更新 `docs/frontend/player-state.md` 和 `docs/frontend/reusable-components.md`，必要时新增播放器集成文档。
+   - 当前进展：已安装 `@vidstack/react`，新增 `frontend/src/components/VidstackVideoPlayer.tsx`，播放器页已改为 Vidstack 控制层；倍速、播放版本和播放模式使用播放器内部自定义按钮菜单；PIP、全屏、音量和静音按钮由 Vidstack 社区皮肤和自定义兜底控件提供；PIP 不支持时会显示错误通知；切换播放版本时会记录并恢复播放进度和播放/暂停状态。播放源通过 Vidstack `MediaPlayer` 加载，媒体事件继续落到原生 video 事件监听，并保留 8 秒未加载 metadata 的错误兜底，确保进入现有错误日志路径。
+
+6. 增加开发者模式与错误日志页面。
    - 背景：播放器失败诊断信息不应直接显示给普通用户，但仍需要保留给开发/排查使用。
    - 设置项：
      - 新增“开发者模式”开关，默认关闭。

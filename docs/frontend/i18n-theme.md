@@ -11,6 +11,7 @@ Implementation files:
 - `frontend/src/state/AuthContext.tsx`
 - `frontend/src/components/StatusView.tsx`
 - `frontend/src/components/ErrorBoundary.tsx`
+- `frontend/src/components/VidstackVideoPlayer.tsx`
 - `frontend/src/lib/local.ts`
 - `local_store.go`
 
@@ -20,6 +21,7 @@ Implementation files:
 - Text should use `useI18n().t(key)` when it is shared navigation, settings, common state, or user-facing action copy.
 - New pages should add keys to both dictionaries in `I18nContext.tsx`.
 - The developer logs page, developer mode setting, log retention setting, and simplified player media-error copy must have both zh/en keys.
+- Vidstack labels, player-internal profile/playback-mode controls, speed menu copy, fullscreen, volume, mute, and PIP fallback notices must have both zh/en keys.
 - Avoid scattering long-lived literal UI labels when they can be translated.
 - Use interpolation through `t('key', { name: value })` instead of string concatenation when counts, dates, or names are embedded in copy.
 - Reusable components should receive already translated labels or call `useI18n()` internally when they own the copy.
@@ -41,6 +43,7 @@ Implementation files:
   - `action.selected`
 - Avoid hard-coded light colors in page surfaces, borders, hovers, and panels.
 - Video canvas/background can remain black.
+- Vidstack CSS should be themed through CSS variables or scoped overrides rather than editing `node_modules`.
 
 ## Current Coverage
 

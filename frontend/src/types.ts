@@ -6,6 +6,7 @@ export type PlaybackSource = 'library' | 'playlist' | 'favorites' | 'history' | 
 export type AppLanguage = 'zh' | 'en';
 export type AppThemeMode = 'light' | 'dark';
 export type TranscodeStatus = 'none' | 'pending' | 'running' | 'success' | 'failed';
+export type VideoProfileKind = 'file' | 'hls';
 
 export interface ApiResponse<T> {
   code: number;
@@ -136,6 +137,10 @@ export interface LibraryVideo {
 export interface VideoProfile {
   profile: string;
   label: string;
+  kind?: VideoProfileKind;
+  path?: string;
+  segment_dir?: string;
+  segment_count?: number;
   video_codec: string;
   audio_codec: string;
   container_format: string;
